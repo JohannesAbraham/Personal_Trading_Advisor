@@ -1,0 +1,43 @@
+{
+  "recurring_weekly": [
+    {
+      "name": "NSE Tuesday Afternoon Index Expiry",
+      "weekday": 1,
+      "start_ist": "13:30",
+      "end_ist": "15:30",
+      "severity": "HIGH",
+      "block_new_breakouts": false,
+      "note": "Heightened gamma/theta pin volatility after 13:30 IST on Tuesday expiry."
+    }
+  ],
+  "scheduled_events": [
+    {
+      "date": "2026-12-08",
+      "name": "RBI MPC Monetary Policy Decision",
+      "severity": "HIGH",
+      "block_new_breakouts": true,
+      "note": "Rate decision & Governor press conference at 10:00 IST."
+    },
+    {
+      "date": "2027-02-01",
+      "name": "Union Budget of India",
+      "severity": "CRITICAL",
+      "block_new_breakouts": true,
+      "note": "Extreme intraday headline spikes expected across all NSE sectors."
+    },
+    {
+      "date": "2027-02-26",
+      "name": "MSCI Quarterly Index Rejig Effective",
+      "severity": "MEDIUM",
+      "block_new_breakouts": false,
+      "note": "Closing auction passive flow imbalance after 14:45 IST."
+    },
+    {
+      "date": "2027-03-31",
+      "name": "Nifty 50 Semi-Annual Rebalancing",
+      "severity": "MEDIUM",
+      "block_new_breakouts": false,
+      "note": "Index constituent weight adjustment."
+    }
+  ]
+}

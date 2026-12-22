@@ -1,0 +1,85 @@
+1. Daily Startup (3 Terminals)
+Run these from D:\PROJECT\Stocks_Updated in Git Bash:
+
+Terminal 1 — Local AI (Ollama on Windows)
+
+Bash
+OLLAMA_MAX_LOADED_MODELS=1 ollama serve
+(Skip this if the Ollama Windows tray app is already running. If you haven't pulled the embedding model yet, run ollama pull qwen3-embedding:0.6b once.)
+
+Terminal 2 — Database & FastAPI Backend (Docker)
+
+Bash
+cd /d/PROJECT/Stocks_Updated
+docker compose up -d db backend
+
+Terminal 3 — React Frontend (Vite)
+
+cd /d/PROJECT/Stocks_Updated/frontend
+npm run dev
+Open UI: http://localhost:5173
+
+Open API Docs: http://localhost:8000/docs
+
+2. Applying Changes
+After editing .env (no rebuild needed):
+docker compose up -d db backend
+
+After changing Python code, requirements.txt, or Dockerfile:
+docker compose up -d --build backend
+
+After changing .env file
+docker compose up -d --build --force-recreate backend
+
+After backend Changes
+docker compose up -d --build backend
+
+# Watch live backend logs (or redirect to a log file for debugging)
+docker compose logs -f backend
+docker compose logs backend > backend_debug.log
+docker compose logs -f --no-color backend 2>&1 | tee backend_debug.log
+
+After changing frontend/package.json:
+cd /d/PROJECT/Stocks_Updated/frontend
+npm install
+
+
+3. Preflight, Backfill & Backtesting
+
+Run Live Cutover Preflight Check:
+docker compose exec backend python -m backend.scripts.preflight_check
+
+Backfill 12–18 Months of Candles & Run VectorBT Backtest:
+docker compose exec backend python -m backend.scripts.backfill_and_backtest --run-backtest
+
+
+Train Phase-2 LightGBM Meta-Model (once 50+ outcomes are resolved):
+docker compose exec backend python -m backend.backtest.train_meta_model
+
+
+4. Monitoring, Logs & Shutdown
+Check running containers:
+docker compose ps
+
+Stream live backend logs (Ctrl+C exits logs without stopping the container):
+docker compose logs -f backend
+
+
+Check if the backend was OOM-killed:
+docker inspect trading_analyst_backend --format "OOMKilled: {{.State.OOMKilled}} | ExitCode: {{.State.ExitCode}} | Restarts: {{.RestartCount}}"
+
+Stop all Docker containers cleanly:
+docker compose down
+
+
+5. Tests & Code Checks
+Backend tests & lint:
+cd /d/PROJECT/Stocks_Updated
+pytest
+ruff check .
+
+
+Frontend typecheck & production build:
+cd /d/PROJECT/Stocks_Updated/frontend
+npm run typecheck
+npm run build

@@ -1,0 +1,418 @@
+================================================================================
+PERSONAL INDIAN EQUITY AI TRADING ANALYST (NSE/BSE — ALERTS ONLY)
+COMPLETE SYSTEM ARCHITECTURE, FILE STRUCTURE & MODULE REFERENCE
+================================================================================
+
+1. SYSTEM PURPOSE & NON-NEGOTIABLE CONSTRAINTS
+--------------------------------------------------------------------------------
+This application is a personal, 100% open-source AI-assisted Intraday, Swing,
+and Corporate Filings Analysis & Telegram Alert platform for Indian equities
+(NSE/BSE).
+
+Core Operating Invariants:
+  1. ALERTS_ONLY (Zero Broker Order Execution):
+     - Settings.app_mode is fixed to Literal["ALERTS_ONLY"].
+     - The application NEVER places, modifies, cancels, or converts orders, nor
+       creates GTT rules on any broker. It outputs suggested Entry Zone,
+       ATR(14) Stop-Loss, Target Price, and Suggested Quantity solely as
+       analysis text in the React dashboard and Telegram alerts.
+  2. Deterministic Python Controls All Market Math & Safety Gates:
+     - LLMs NEVER read raw candlestick arrays or chart images.
+     - All OHLCV aggregation, indicators (EMA, VWAP, RSI, ADX, ATR), market
+       regime classification, ASM/GSM/ESM/T2T surveillance exclusions, macro/expiry
+       calendar checks, 5-level Snap Quote spread/circuit gates, position sizing,
+       and signal outcome tracking run deterministically in pure Python.
+     - Financial metrics (market cap, TTM revenue, net profit, debt, operating
+       cash flow) live in SQL (`company_fundamentals`) and are injected into prompts
+       as immutable context — RAG/LLM never performs financial arithmetic.
+  3. Zero Paid APIs & Zero Sentiment-Polarity Filtering:
+     - News triage uses NO FinBERT or positive/negative polarity gating.
+       Uncertain news items fail-open to local Qwen3 8B (`think=False`).
+     - Market data runs cleanly on either offline `MockMarketDataAdapter` or
+       read-only `AngelOneDataAdapter` (`SmartConnect` + `SmartWebSocketV2`).
+  4. 16 GB RAM Discipline:
+     - Heavy local AI stages run sequentially (`OLLAMA_MAX_LOADED_MODELS=1`).
+     - Embedding and reranker models are explicitly unloaded with `gc.collect()`
+       and optional `torch.cuda.empty_cache()`.
+     - Annual report PDFs queue strictly one-by-one and commit vector chunks
+       in batches of 16.
+
+
+2. HIGH-LEVEL SYSTEM ARCHITECTURE
+--------------------------------------------------------------------------------
+Services Topology (`docker-compose.yml`):
+  [Host Machine]
+    Ollama (http://host.docker.internal:11434) -> qwen3:8b, qwen3-embedding:0.6b
+  [Docker Compose Network]
+    +-- db       : timescale/timescaledb-ha:pg17 (TimescaleDB + pgvector, 2 GB limit, port 5432)
+    +-- backend  : Python 3.12-slim + FastAPI + Uvicorn + APScheduler (4 GB limit, port 8000)
+    +-- frontend : Node 22-alpine + React 18 + Vite + Tailwind + lightweight-charts (1 GB limit, port 5173)
+
+Data & Control Flow Diagrams:
+
+  (A) Live Market Data & Intraday 4-Pillar Engine
+  -----------------------------------------------
+  Angel One SmartAPI (SmartConnect + SmartWebSocketV2, paise/100 -> INR)
+     OR MockMarketDataAdapter
+          |
+          v  (UTC Ticks; exponential-backoff WS reconnect; 90-day chunked REST backfill <=2 req/s)
+  CandleAggregator (strictly 09:15 IST anchored: 5m, 30m, 1H)
+          |
+          +--> TimescaleDB `candles` hypertable (columnstore after 7d, segmented by symbol, timeframe)
+          +--> WebSocketBroadcaster (/ws/stream live ticks, closed candles, health, alerts)
+          +--> IntradayFourPillarAnalyzer (closed-candle only; 09:25-14:30 IST window)
+                  |-- 4 Pillars (0-100): 30m EMA20/50, VWAP & 15m ORH/ORL, 5m RSI(14)+Div, RVOL/Catalyst
+                  |-- Deterministic Filters: Market Regime + Surveillance + Event Calendar
+                  |                        + 5-Level Snap Quote Depth + 5d Exhaustion + ATR Sizing
+                  |                        + Sector Overlap + Phase-1/Phase-2 LightGBM Meta-Labeler
+                  v
+           TelegramNotifier (45m intraday cooldown + retry queue) + VirtualSignalOutcomeTracker
+
+  (B) News & Filings Stage 1 -> Fast PDF -> Qwen3 8B Pipeline
+  -----------------------------------------------------------
+  BSE Announcements / NSE Announcements / LiveMint RSS / Economic Times RSS (+ offline fixtures)
+          |
+          v
+  Stage1FilterPipeline (NO FinBERT):
+     1. Watchlist ticker filter (`company_fundamentals.is_watchlist`)
+     2. SEBI Reg 30 routine noise regex blocklist
+     3. FastEmbed (BAAI/bge-small-en-v1.5, 384d) -> TimescaleDB `news_vectors` (7d auto-retention)
+        deduplicates cosine similarity > 0.85
+     4. Fail-open Semantic Router (material corporate events OR uncertain -> pass to LLM)
+          |
+          v
+  Fast-Path PDF Extractor (`fast_path.py`): PyMuPDF4LLM (+ RapidOCR fallback for scanned PDFs)
+          |
+          v
+  QwenNewsScorer (`qwen3:8b`, think=False, temperature=0, 180s timeout, SQL context injected)
+          |
+          v
+  Permanent `news_events` JSON verdict -> Telegram BREAKING_NEWS alert + UI WebSocket push
+
+  (C) Dual-Engine Annual Report Hybrid RAG & Swing Pipeline
+  ---------------------------------------------------------
+  Multi-File Upload (POST /api/rag/upload -> saves temp PDFs to disk -> returns 202 Accepted)
+          |
+          v
+  RagIngestionQueue (asyncio.Lock processes strictly 1 PDF at a time, deletes temp file + gc.collect())
+          |
+          v
+  Dual-Engine PDF Parser (`backend/rag/parser.py`):
+     +-- "fast" (Default): `pymupdf4llm` Markdown extraction page-by-page (`use_ocr=False`)
+     +-- "deep" (Night):   Tuned Docling (`do_ocr=False`, `PyPdfiumDocumentBackend`, 25-page slices,
+                           `result.input._backend.unload()` + `gc.collect()` per slice)
+                           -> Automatically falls back to "fast" on any error
+          |
+          v
+  HybridRagService.ingest_chunks() -> batches of 16 chunks + `gc.collect()` between batches
+     -> Ollama /api/embed (`qwen3-embedding:0.6b`, 512d MRL) -> `fundamental_vectors` (`halfvec(512)` HNSW + `tsvector` GIN)
+          |
+          v
+  Retrieval & Audit: Dense cosine + SQL FTS (`ts_rank_cd`) -> RRF Top-20 -> Qwen3-Reranker-0.6B Top 5-8
+     -> Interactive Q&A (`qwen3:8b`, 180s timeout) OR Overnight Scorecard (`swing_rag_scorecards`)
+     -> SwingAnalyzer (Daily EMA 20/50/200 Pullback / Low-ATR Breakout gated by `red_flag_detected`)
+
+  (D) Scheduled Background Jobs (`backend/main.py` APScheduler, Asia/Kolkata)
+  ---------------------------------------------------------------------------
+    * 01:30 IST Cron   : Overnight Hybrid RAG quality & red-flag scorecard audit
+    * 08:45 IST Cron   : Angel One daily TOTP login & 200+ candle warmup (skipped on NSE holidays)
+    * 08:50 IST Cron   : ASM / GSM / ESM / T2T surveillance list sync
+    * 08:55 IST Cron   : Pre-market Swing watchlist scan (skipped on NSE holidays)
+    * 09:05 IST Cron   : Pre-market Global Pulse + Calendar Telegram brief (skipped on NSE holidays)
+    * 15:45 IST Cron   : EOD Virtual Outcome expiry, Swing scan & EOD Telegram recap (skipped on holidays)
+    * Every 5s / 10s / 15s / 60s / 300s Intervals:
+        WS health broadcast (5s), Stale-tick monitor (10s), Expired candle flush (15s),
+        Market regime refresh (60s), Telegram retry queue flush (60s), Live news polling (300s)
+
+
+3. DATABASE SCHEMA (`timescale/timescaledb-ha:pg17`)
+--------------------------------------------------------------------------------
+  * `candles` (TimescaleDB Hypertable on `timestamp`; PK: `(symbol, timeframe, timestamp)`):
+      Stores 1m/5m/15m/30m/1H/1D OHLCV bars; columnstore enabled with
+      `segmentby = 'symbol, timeframe'`, `orderby = 'timestamp DESC'`, and a
+      7-day native columnstore compression policy (`add_columnstore_policy`).
+  * `company_fundamentals` (SQL table; PK: `symbol`):
+      Watchlist flags, Angel One tokens (including `99926000` NIFTY, `99926017`
+      INDIAVIX, `99926009` BANKNIFTY), NSE sector, immutable financial metrics
+      (`market_cap_cr`, `ttm_revenue_cr`, `net_profit_cr`, `debt_cr`,
+      `operating_cash_flow_cr`, `split_adjusted`), and `surveillance_flags` JSONB.
+  * `news_events` (SQL table; PK: `id`, unique `external_id`):
+      Permanent audit log of Stage 1 status + structured `Qwen3 8B` JSON verdicts.
+  * `news_vectors` (TimescaleDB Hypertable on `created_at`; PK: `(id, created_at)`):
+      384-dim `BAAI/bge-small-en-v1.5` vectors (`Vector(384)`) with automatic
+      7-day TimescaleDB retention drop policy (`add_retention_policy`).
+  * `fundamental_vectors` (SQL + `pgvector`; PK: `id`):
+      Multi-year annual report/concall chunks (`symbol`, `fiscal_year`,
+      `document_name`, `section_title`, `page_number`, `content_md`,
+      `embedding` as `HALFVEC(512)` with HNSW cosine index, and persisted
+      computed `search_tsv` `TSVECTOR` column with GIN index).
+  * `swing_rag_scorecards` (SQL table):
+      Pre-computed multi-year governance red-flag, capex, promise audit, overall
+      quality score, and citations JSONB.
+  * `alerts_history` (SQL table):
+      Every Telegram alert generated (`DRY_RUN`, `SENT`, `QUEUED_RETRY`),
+      including entry zone, stop-loss, target, suggested qty, risk INR, and payload.
+  * `signal_outcomes` (SQL table):
+      Tracks virtual outcomes (`OPEN`, `TARGET_HIT`, `STOP_HIT`, `EXPIRED`),
+      P&L R-multiple, and `features_snapshot` JSONB for Phase-2 LightGBM.
+  * `rag_ingestion_jobs` (SQL table; PK: `job_id`):
+      Persists queued/processing/completed/failed PDF upload jobs across restarts;
+      stale `"processing"`/`"queued"` rows reset to `"failed"` on startup.
+
+
+4. COMPLETE FILE STRUCTURE & FILE-BY-FILE REFERENCE
+--------------------------------------------------------------------------------
+Root Directory (`D:\PROJECT\Stocks_Updated\`):
+├── ARCHITECTURE.txt                  <- This architecture & file reference guide
+├── GEMINI.md                         <- Authoritative engineering constraints, SmartAPI contract & rules
+├── .env                              <- Local runtime secrets & overrides (NEVER commit; gitignored)
+├── .env.example                      <- Safe environment variable template for mock & live cutover
+├── .gitignore                        <- Excludes .venv, node_modules, .env, logs/, dist/, pgdata/, caches
+├── docker-compose.yml                <- Multi-container stack: TimescaleDB pg17 (`db`), FastAPI (`backend`), Vite (`frontend`)
+├── pyproject.toml                    <- Python 3.11+/3.12 packaging, pytest config, Ruff rules (`line-length = 100`)
+├── scripts.txt                       <- Local Windows/Docker developer command cheatsheet
+├── backend_debug.log                 <- Captured local container debug log output (`*.log` gitignored)
+├── .vscode/
+│   └── settings.json                 <- VS Code config enabling `.env` injection in Python terminals
+│
+├── backend/                          <- Python FastAPI application & domain engines
+│   ├── Dockerfile                    <- Python 3.12-slim image installing CPU PyTorch + backend dependencies
+│   ├── requirements.txt              <- Locked runtime & dev dependency spec for Docker/pip builds
+│   ├── __init__.py                   <- Backend root package marker
+│   ├── main.py                       <- FastAPI app factory `create_app()`, lifespan DB migration/seeding, service wiring,
+│   │                                    CORS middleware, router registration, tick worker & APScheduler cron/interval jobs
+│   │
+│   ├── api/                          <- HTTP & WebSocket FastAPI routers (`/api/...` and `/ws/stream`)
+│   │   ├── __init__.py               <- Package marker
+│   │   ├── backtest.py               <- `POST /api/backtest/run`, `GET /api/backtest/latest`,
+│   │   │                                `GET /api/backtest/meta-model/status`, `POST /api/backtest/meta-model/train`
+│   │   ├── diagnostics.py            <- `GET /api/system/preflight` live cutover readiness endpoint (60s Ollama check)
+│   │   ├── intraday.py               <- `GET /api/intraday/regime` (read-only cache/fallback when `refresh=false`; `DataException`-safe),
+│   │   │                                `GET /api/intraday/signals`, `GET /api/intraday/chart/{symbol}`,
+│   │   │                                `POST /api/intraday/simulate` (isolated preview: never writes DB, chart cache, or outcomes)
+│   │   ├── market_data.py            <- `GET /api/system/status`, `GET /api/market-data/health`, `POST /api/market-data/reconnect`,
+│   │   │                                `POST /api/market-data/sync-scrips`, `GET /api/market-data/watchlist`,
+│   │   │                                `GET /api/market-data/candles`, `GET /api/market-data/depth/{symbol}`,
+│   │   │                                `POST /api/market-data/backfill`
+│   │   ├── news.py                   <- `GET /api/news/events`, `POST /api/news/ingest`, `GET /api/alerts/history`,
+│   │   │                                `POST /api/alerts/flush-retries`
+│   │   ├── rag.py                    <- `POST /api/rag/upload` (202 multi-PDF sequential queue), `GET /api/rag/jobs`,
+│   │   │                                `DELETE /api/rag/jobs` (clear failed/queued), `GET /api/rag/documents`,
+│   │   │                                `POST /api/rag/ingest-fixtures`, `POST /api/rag/analyze/{symbol}`,
+│   │   │                                `GET /api/rag/scorecards`, `POST /api/rag/query`
+│   │   ├── swing.py                  <- `GET /api/swing/signals`, `GET /api/swing/chart/{symbol}`,
+│   │   │                                `POST /api/swing/scan`, `POST /api/swing/simulate`
+│   │   ├── tracker.py                <- `GET /api/tracker/outcomes`, `GET /api/tracker/surveillance`,
+│   │   │                                `POST /api/tracker/surveillance/sync`, `GET /api/tracker/calendar`
+│   │   └── ws.py                     <- `WebSocketBroadcaster` & `WS /ws/stream` real-time push channel (snapshot, ticks,
+│   │                                    candles, health, news, signals, alerts, ping/pong)
+│   │
+│   ├── short_term/                   <- Intraday 4-Pillar analysis domain package
+│   │   ├── __init__.py               <- Exports intraday analyzer, overlays, divergence & IST window helpers
+│   │   └── analyzer.py               <- `IntradayFourPillarAnalyzer` (09:25-14:30 IST non-holiday closed-candle engine):
+│   │                                    maintains rolling `bars_5m` & 30m-TTL `bars_1d` caches (no repeat `getCandleData` on closes),
+│   │                                    skips `DataException` safely, computes 30m EMA 20/50, 5m VWAP/ORH, RSI+div, RVOL, emits alerts/outcomes
+│   │
+│   ├── long_term/                    <- Multi-day / Swing analysis domain package
+│   │   ├── __init__.py               <- Exports swing analyzer, overlays, and setup detector
+│   │   └── analyzer.py               <- `SwingAnalyzer` (Daily/1H EMA 20/50/200 Trend Pullback & Low-ATR Base Breakout):
+│   │                                    gates bullish setups strictly using `swing_rag_scorecards.red_flag_detected`
+│   │
+│   ├── rag/                          <- Dual-Engine Annual Report parser, Ollama embedder & sequential upload queue
+│   │   ├── __init__.py               <- Public exports for parser engine, `embed_texts()`, queue & schemas
+│   │   ├── embeddings.py             <- `embed_texts()`: async Ollama `/api/embed` (`qwen3-embedding:0.6b`, 4-chunk batches,
+│   │   │                                `AsyncHTTPTransport(retries=2)`, `Connection: close`, 8x capped exponential backoff
+│   │   │                                `5->60s`, `/api/tags` readiness poll on connect/protocol resets, 512d MRL projection)
+│   │   ├── schemas.py                <- `ParserMode`, `ParsedRagChunk`, `RagParseResult`, `RagIngestionJobView`,
+│   │   │                                `RagIndexedDocumentSummary`, `infer_fiscal_year_from_filename()`, batch constants
+│   │   ├── parser.py                 <- `parse_pdf_dual_engine()`: `"fast"` (`pymupdf4llm` default) & `"deep"` (tuned Docling
+│   │   │                                `do_ocr=False`, `PyPdfiumDocumentBackend`, 25-page slices, `_backend.unload()`, `gc.collect()`),
+│   │   │                                with automatic failsafe fallback from `"deep"` to `"fast"`
+│   │   └── queue.py                  <- `RagIngestionQueue`: persists multi-file uploads to temp disk & `rag_ingestion_jobs` prior
+│   │                                    to `202 Accepted`, resets stale jobs on startup, acquires `OllamaModelCoordinator`
+│   │                                    whole-job lock, processes 1-by-1, and provides `clear_jobs()`
+│   │
+│   ├── backtest/                     <- VectorBT simulation & Phase-2 ML meta-labeling
+│   │   ├── __init__.py               <- Package marker
+│   │   ├── vectorbt_runner.py        <- `run_walk_forward_backtest()` querying TimescaleDB candles (`auto_backfill` 90d chunks),
+│   │   │                                simulating `SWING_EMA_PULLBACK` / `INTRADAY_MOMENTUM` across walk-forward folds
+│   │   │                                with Indian brokerage, STT, stamp/SEBI fees & slippage (`IndianCostConfig`)
+│   │   ├── lgbm_meta_labeler.py      <- `MetaLabelScorer`: Phase-1 pass-through until `min_samples` outcomes exist, then
+│   │   │                                Phase-2 LightGBM P(Win) alert filter gate
+│   │   └── train_meta_model.py       <- `train_lightgbm_meta_model()` + CLI runner reading resolved `signal_outcomes` (`TARGET_HIT`/
+│   │                                    `STOP_HIT`) to fit and persist the LightGBM booster artifact
+│   │
+│   ├── scripts/                      <- Operational maintenance & verification CLIs
+│   │   ├── __init__.py               <- Package marker
+│   │   ├── preflight_check.py        <- CLI (`python -m backend.scripts.preflight_check`) printing live cutover readiness
+│   │   │                                table or JSON across DB Policies, Ollama (60s smoke test), SmartAPI & Telegram
+│   │   └── backfill_and_backtest.py  <- CLI (`python -m backend.scripts.backfill_and_backtest`) pulling 12-18m 5m/30m/1D
+│   │                                    candles in <=90d chunks (<=2 req/s) into TimescaleDB + optional `--run-backtest`
+│   │
+│   └── shared/                       <- Shared infrastructure, DB, market data, filters, AI & notifications
+│       ├── __init__.py               <- Package marker
+│       ├── config.py                 <- Pydantic `Settings` (`.env` loader, `app_mode="ALERTS_ONLY"`, `ollama_model`,
+│       │                                `ollama_embedding_model`, SmartAPI/Telegram/capital settings, safe `public_summary()`)
+│       ├── diagnostics.py            <- Live cutover verification logic (`run_preflight_checks()`, 300s cache unless `force=True`,
+│       │                                DB policy catalog check, Ollama `/api/tags` + chat smoke skipped during embedding lock)
+│       ├── logging_config.py         <- Rotating JSONL logger (`logs/trading_analyst.jsonl`) + `SecretRedactingJsonFormatter`
+│       │                                stripping Angel One keys/PIN/TOTP/JWT/feed tokens and Telegram bot tokens
+│       │
+│       ├── db/                       <- PostgreSQL 17 + TimescaleDB + pgvector persistence
+│       │   ├── __init__.py           <- Exports engine factory, migrations, ORM models & seeds
+│       │   ├── session.py            <- Async SQLAlchemy engine/sessionmaker + `get_db_session` FastAPI dependency
+│       │   ├── models.py             <- ORM schemas: `CandleRecord`, `CompanyFundamental`, `NewsEvent`, `NewsVector`,
+│       │   │                            `FundamentalVector` (`HALFVEC(512)` HNSW + `TSVECTOR` GIN), `SwingRagScorecard`,
+│       │   │                            `AlertHistory`, `SignalOutcome`, `RagIngestionJob`
+│       │   ├── migrations.py         <- Idempotent DDL (`run_migrations`): enables `timescaledb` & `vector`, creates tables,
+│       │   │                            applies `candles` hypertable + 7d columnstore and `news_vectors` hypertable + 7d retention
+│       │   ├── seeds.py              <- `DEFAULT_INDEX_INSTRUMENTS` (`99926000` NIFTY, `99926017` INDIAVIX, `99926009` BANKNIFTY)
+│       │   │                            and seeded NSE watchlist fundamentals (`seed_defaults()`)
+│       │   └── outcome_tracker.py    <- `VirtualSignalOutcomeTracker` + `compute_outcome_kpis()`: tracks OPEN setups, resolves
+│       │                                TARGET_HIT/STOP_HIT/EXPIRED on candle closes (SL checked first), computes win rate & R-multiples
+│       │
+│       ├── market_data/              <- Read-only Market Data Abstraction & OHLCV pipeline
+│       │   ├── __init__.py           <- Re-exports adapter contract, implementations, aggregator & persistence helpers
+│       │   ├── base.py               <- `MarketDataAdapter` ABC + `Candle`, `Tick`, `DepthLevel`, `MarketDepthSnapshot`,
+│       │   │                            `FeedHealth` schemas, holiday-aware `is_nse_market_hours()`, and rate-limited 90d `backfill_historical_candles()`
+│       │   ├── mock_adapter.py       <- `MockMarketDataAdapter`: deterministic synthetic OHLCV, Snap Quote depth (wide-spread &
+│       │   │                            near-circuit edge modes), and simulated live ticks for offline dev/testing
+│       │   ├── angelone_adapter.py   <- `AngelOneDataAdapter` (read-only): `asyncio.Lock`-guarded TOTP login/session reuse,
+│       │   │                            SmartAPI scrip master filter (`-EQ` & `AMXIDX`), serialized REST limiter (2.0s
+│       │   │                            `getCandleData`, 0.5s general, 30s `_rate_limit_until` cooldown incl. AB1021, 5s depth cache),
+│       │   │                            and single-instance `SmartWebSocketV2` (`max_retry_attempt=0`, 4-arg `_on_close`, backoff reconnect)
+│       │   ├── factory.py            <- `create_market_data_adapter()` selecting `mock` vs `angelone` via `MARKET_DATA_PROVIDER`
+│       │   ├── candle_aggregator.py  <- `CandleAggregator` building closed 5m/30m/1H candles aligned strictly to `09:15 IST`
+│       │   └── persistence.py        <- Async chunked `upsert_candles()`, `load_candles()`, and `upsert_scrip_master_entries()`
+│       │
+│       ├── filters/                  <- Deterministic pure-Python pre-alert safety gates
+│       │   ├── __init__.py           <- Re-exports all filter functions, dataclasses & holiday helpers
+│       │   ├── regime.py             <- `classify_market_regime()`, `evaluate_live_regime()`, `compute_session_vwap_series()`:
+│       │   │                            classifies Nifty 50 (`99926000`) + VIX (`99926017`) into Trending Bull / Sideways Chop / High-VIX Shock
+│       │   ├── surveillance.py       <- `SurveillanceRegistry`: syncs NSE ASM/GSM/ESM/T2T lists (+ offline fixtures) into DB/memory
+│       │   ├── calendar_pulse.py     <- `evaluate_event_calendar()` & `fetch_global_pulse()` (GIFT Nifty, US, Brent, USD/INR + fixtures)
+│       │   ├── event_calendar.json   <- Scheduled RBI MPC, Union Budget, MSCI/Nifty rejigs & Tuesday expiry window rules
+│       │   ├── holidays.py           <- `load_nse_holidays()`, `get_nse_holiday_name()`, `is_nse_trading_day()`
+│       │   ├── nse_holidays.json     <- Curated 2026-2027 NSE equity trading holiday calendar
+│       │   ├── depth_check.py        <- `evaluate_depth_safety()`: suppresses/warns on spread > 0.15%, < 1.5% circuit buffer, or thin depth
+│       │   └── exhaustion_sizing.py  <- `check_five_day_exhaustion()` (> 7.5% penalty), `calculate_atr14()`, `calculate_trade_plan()`
+│       │                                (1.5x ATR SL, 1:2 target, capital risk % sizing), `check_sector_overlap()`
+│       │
+│       ├── news_ai/                  <- Free news triage, PDF extraction & Hybrid Annual Report RAG
+│       │   ├── __init__.py           <- Re-exports scrapers, Stage 1 pipeline, fast PDF & LLM client
+│       │   ├── scrapers.py           <- Async BSE/NSE corporate announcements & LiveMint/ET RSS fetchers + deterministic fixtures & alias map
+│       │   ├── filter_pipeline.py    <- `Stage1FilterPipeline`: Watchlist -> Reg 30 blocklist -> FastEmbed 384d cosine > 0.85 dedup -> fail-open Router
+│       │   ├── fast_path.py          <- `extract_pdf_markdown()`: PyMuPDF4LLM 1-10p extraction with automatic RapidOCR fallback on scanned PDFs
+│       │   ├── llm_client.py         <- `QwenNewsScorer` (`qwen3:8b`, `think=False`, `temp=0`, 180s timeout, Pydantic JSON verdict + mock mode)
+│       │   ├── service.py            <- `ingest_news_items()`, `InMemoryNewsStore`, `query_news_events()`: ties Stage 1 -> Fast PDF -> Qwen3 8B -> Telegram/DB
+│       │   ├── ollama_lock.py        <- `OllamaModelCoordinator`: exclusive whole-job embedding lock preventing `qwen3:8b` eviction
+│       │   │                            during RAG ingestion; exposes batch progress for `/api/rag/*` 503s, preflight & news deferrals
+│       │   └── deep_rag.py           <- `HybridRagService`, `InMemoryRagStore`, `embed_texts_with_ollama()`, `compute_rrf_scores()`, `unload_models()`:
+│       │                                batch-16 Ollama `/api/embed` (`qwen3-embedding:0.6b`, 180s timeout) + `gc.collect()`, Hybrid `pgvector`
+│       │                                halfvec(512) + `tsvector` RRF Top-20 -> Qwen3-Reranker-0.6B -> Qwen3 8B cited Q&A (180s timeout) &
+│       │                                multi-year overnight scorecard generation
+│       │
+│       └── notifications/            <- Telegram delivery & read-only command handlers
+│           ├── __init__.py           <- Re-exports `TelegramNotifier`, templates & bot builder
+│           └── telegram.py           <- `TelegramNotifier`: formatted HTML trade cards & breaking news alerts, 45m intraday / 24h swing
+│                                        anti-spam cooldowns, exponential-backoff retry queue, stale-tick warnings, morning brief,
+│                                        EOD recap, `send_preflight_ping()`, and read-only `/status`, `/regime`, `/watchlist` commands
+│
+│   └── tests/                        <- Automated `pytest` suite (`57` tests covering Milestones 1-6)
+│       ├── __init__.py               <- Package marker
+│       ├── conftest.py               <- Shared `test_settings` & `mock_adapter` fixtures
+│       ├── test_api_intraday_tracker.py  <- Validates coroutine APScheduler jobs + `/api/intraday/*` and `/api/tracker/*`
+│       ├── test_api_market_data.py       <- Tests `/api/system/status`, `/api/market-data/*`, and `/ws/stream` WebSocket snapshot/ping
+│       ├── test_api_news.py              <- Tests awaited health broadcast job + `/api/news/ingest`, `/api/news/events`, `/api/alerts/history`
+│       ├── test_backtest_and_lightgbm.py <- Tests VectorBT walk-forward Indian cost simulation & Phase-1/Phase-2 LightGBM training/gating
+│       ├── test_candle_aggregator.py     <- Tests strict `09:15 IST` bucket alignment (5m/30m/1H) & candle-close emission
+│       ├── test_config_and_safety.py     <- AST-scans entire `backend/` against broker order calls; verifies zero secret exposure
+│       ├── test_db_migrations.py         <- Tests idempotent TimescaleDB policies, `news_vectors` PK, `fundamental_vectors` HNSW/GIN & index tokens
+│       ├── test_deep_rag_and_swing.py    <- Tests RRF scoring, annual report PDF Q&A citations, model unloading & Swing RAG red-flag suppression
+│       ├── test_e2e_pipeline.py          <- End-to-end integration test across Ticks -> Intraday -> Swing -> VectorBT -> RAG
+│       ├── test_intraday_and_outcomes.py <- Tests IST trading window (`09:25-14:30`), 4-pillar scoring & virtual signal outcome resolution
+│       ├── test_market_data_adapters.py  <- Tests Mock/AngelOne adapters, `-EQ`/`AMXIDX` filtering, paise/100 WS ticks & 90d chunked backfill
+│       ├── test_milestone5_hardening.py  <- Tests `GET /api/system/preflight`, holiday window blocking, WS reconnect backoff, log redaction & CLIs
+│       ├── test_milestone6_rag_dual_queue.py <- Tests FY filename auto-detection, Fast vs Docling (25p slices, `_backend.unload()`), fallback,
+│       │                                        batch-16 DB commits, `202` sequential multi-PDF queueing, temp cleanup & `/api/rag/jobs|documents`
+│       ├── test_news_pipeline.py         <- AST-verifies zero FinBERT usage; tests Stage 1 order, dedup (`> 0.85`) & fail-open routing
+│       ├── test_pdf_and_llm.py           <- Tests PyMuPDF4LLM + RapidOCR fallback, SQL prompt injection & Qwen3 8B 180s client (`think=False`)
+│       ├── test_safety_filters.py        <- Tests Market Regime, ASM/T2T blacklist, Depth/Circuit checks, 5d exhaustion, ATR sizing & calendar
+│       └── test_telegram_notifications.py <- Tests 45m/24h cooldowns, unreachable API retry queue & read-only Telegram command formatting
+
+
+Frontend (`D:\PROJECT\Stocks_Updated\frontend\`):
+├── Dockerfile                        <- Node 22-alpine dev container serving Vite on port 5173
+├── index.html                        <- Dark-mode HTML shell loading `/src/main.tsx`
+├── package.json                      <- React 18, TypeScript, Vite, Tailwind, `lightweight-charts`, TanStack Query, `lucide-react`
+├── package-lock.json                 <- Locked npm dependency graph
+├── postcss.config.js                 <- PostCSS pipeline configuring Tailwind CSS & Autoprefixer
+├── tailwind.config.js                <- Custom Inter sans & JetBrains Mono typography theme
+├── tsconfig.json                     <- Strict TypeScript compiler options for `src/`
+├── tsconfig.node.json                <- TypeScript project config for Vite build config
+├── vite.config.ts                    <- Proxies `/api` and `/ws` via `VITE_API_PROXY_TARGET` (default `http://localhost:8000`)
+└── src/
+    ├── main.tsx                      <- React 18 root mount wrapped in TanStack `QueryClientProvider`
+    ├── index.css                     <- Tailwind directives + slate-950 dark theme defaults
+    ├── vite-env.d.ts                 <- Vite ambient type declarations (`import.meta.env`)
+    ├── App.tsx                       <- Top-level application shell: owns active tab (`dashboard|intraday|swing|news|rag|tracker`)
+    │                                    and subscribes to `useMarketWebSocket()`
+    ├── types/
+    │   └── market.ts                 <- Strict TypeScript interfaces mirroring backend Pydantic schemas (`FeedHealth`, `Tick`, `Candle`,
+    │                                    `MarketRegimeSnapshot`, `IntradaySignalEvaluation`, `SwingSignalEvaluation`, `NewsEventView`,
+    │                                    `RagIngestionJobView`, `RagIndexedDocumentSummary`, `PreflightReport`, `BacktestSummary`, etc.)
+    ├── api/                          <- Typed `fetch()` REST API client modules
+    │   ├── marketData.ts             <- System status, preflight diagnostics, feed health, reconnect, scrip sync, watchlist, candles, depth
+    │   ├── intraday.ts               <- Regime, intraday signals/charts/simulate, outcomes tracker, surveillance sync, calendar & pulse
+    │   ├── news.ts                   <- News events query, news ingest trigger, Telegram alerts history
+    │   └── swingRagBacktest.ts       <- Swing signals/charts/simulate, multi-PDF RAG upload (`POST /api/rag/upload`), RAG jobs/docs/scorecards/Q&A,
+    │                                    VectorBT backtest & Phase-2 LightGBM training endpoints
+    ├── hooks/                        <- TanStack Query & WebSocket custom hooks
+    │   ├── useMarketWebSocket.ts     <- Live WebSocket client (`ws://127.0.0.1:8000/ws/stream` in `import.meta.env.DEV`, dynamic host in prod)
+    │   ├── useMarketData.ts          <- Queries & mutations for status, preflight, health, watchlist, market depth, reconnect & scrip sync
+    │   ├── useIntraday.ts            <- Queries & mutations for regime, intraday signals/charts, outcomes, surveillance & calendar
+    │   ├── useNews.ts                <- Queries & mutations for news events, alerts history & news ingestion
+    │   └── useSwingRagBacktest.ts    <- Queries & mutations for swing signals/charts, sequential RAG jobs (`2s` poll while active),
+    │                                    indexed documents, scorecards, RAG Q&A, VectorBT backtest & LightGBM meta-model
+    ├── components/                   <- Reusable UI panels & charts
+    │   ├── TopStatusBar.tsx          <- Displays `ALERTS ONLY` badge, provider (`mock`/`angelone`), WS/Session health, Market Regime pill,
+    │   │                                Telegram status, Reconnect/Sync Scrips buttons & expandable Live Cutover System Preflight drawer
+    │   ├── NavigationBar.tsx         <- Tab switcher across all 6 functional views
+    │   ├── CandlestickChart.tsx      <- Dual-pane TradingView `lightweight-charts` intraday candlestick + VWAP, EMA 20/50, 15m ORH/ORL,
+    │   │                                entry/SL/target price lines & synchronized RSI(14) pane
+    │   └── SwingChart.tsx            <- TradingView `lightweight-charts` Daily/1H swing chart with EMA 20/50/200 overlays & Trade Plan levels
+    └── pages/                        <- Route-level tabs rendered by `App.tsx`
+        ├── DashboardPage.tsx         <- Index strip (`NIFTY`, `INDIAVIX`, `BANKNIFTY`), live watchlist LTP table, closed-candle ticker feed
+        │                                & 5-level Snap Quote order-book/circuit inspection panel
+        ├── IntradaySignalsPage.tsx   <- Market Regime banner, symbol/timeframe selector, overlay toggles, live `CandlestickChart`,
+        │                                4-Pillar breakdown, safety gates, ATR Trade Plan & isolated Simulation Preview banner
+        ├── SwingSignalsPage.tsx      <- Symbol/Daily-1H controls, `SwingChart`, RAG Red-Flag Audit badge, Swing Trade Setup Card & simulator
+        ├── NewsFilingsPage.tsx       <- Filterable BSE/NSE/RSS filing log showing Stage 1 gate badge, Qwen3 8B verdict, key numbers & alert feed
+        ├── AnnualReportRagPage.tsx   <- Multi-PDF uploader with editable FY tags, Fast (`pymupdf4llm`) vs Deep (`Docling`) Parser Mode toggle,
+        │                                live Ingestion Queue monitor (`Clear Failed / Queued`), Indexed Documents table, Scorecards &
+        │                                `react-markdown`/`remark-gfm` Q&A panel with cleaned `section_title` `(FYxx, p.NNN)` citations
+        ├── SignalTrackerPage.tsx     <- KPI strip (win rate, total R-multiple, hits/stops), Virtual Signal Outcomes log, Surveillance Blacklist,
+        │                                Event Calendar & Global Pulse, VectorBT Backtester UI & Phase-2 LightGBM training console
+        └── MilestonePlaceholderPage.tsx <- Reusable placeholder scaffold used during earlier incremental milestone rollouts
+
+
+5. QUICK OPERATIONAL & VERIFICATION COMMANDS
+--------------------------------------------------------------------------------
+Start Full Stack (Docker):
+  OLLAMA_MAX_LOADED_MODELS=1 ollama serve          # On host (ensure qwen3:8b & qwen3-embedding:0.6b pulled)
+  docker compose up -d --build db backend frontend # Starts TimescaleDB, FastAPI (:8000), Vite UI (:5173)
+
+Local Dev Outside Docker:
+  .venv\Scripts\uvicorn backend.main:app --reload --port 8000
+  cd frontend && npm run dev
+
+Operational CLIs:
+  .venv\Scripts\python.exe -m backend.scripts.preflight_check
+  .venv\Scripts\python.exe -m backend.scripts.backfill_and_backtest --months 15 --run-backtest
+  .venv\Scripts\python.exe -m backend.backtest.train_meta_model
+
+Test & Build Verification:
+  .venv\Scripts\ruff.exe check .
+  .venv\Scripts\pytest.exe -v
+  cd frontend && npm.cmd run typecheck && npm.cmd run build
+================================================================================
